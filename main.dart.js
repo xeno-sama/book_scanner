@@ -89628,11 +89628,11 @@ $0(){var s=this.a
 return s.Uh(s.w.a.a)},
 $S:0}
 A.bxE.prototype={
-$1(a){return a.gOk()},
+$1(a){return a.gOk()||a.xr===!0},
 $S:19}
 A.bxF.prototype={
 $1(a){var s,r=this.a
-if(!r.k2||a.gOk()){s=!0
+if(!r.k2||a.gOk()||a.xr===!0){s=!0
 if(this.b.length!==0)if(a.x!==this.c){r=r.CW
 r=r==null?null:r.k(0,a.a)
 r=r===!0}else r=s
