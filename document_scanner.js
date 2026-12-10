@@ -358,14 +358,22 @@
     ].join(';');
   }
 
-  function cameraFrameRect(width, height, aspectRatio, scale) {
+  function cameraFrameRect(width, height, aspectRatio, scale, parts) {
     aspectRatio = Number.isFinite(aspectRatio) ? Math.max(0.25, Math.min(4, aspectRatio)) : 15 / 9;
     scale = Number.isFinite(scale) ? Math.max(0.2, Math.min(1, scale)) : 0.85;
-    var frameWidth = width * scale;
-    var frameHeight = frameWidth / aspectRatio;
-    if (frameHeight > height * scale) {
-      frameHeight = height * scale;
-      frameWidth = frameHeight * aspectRatio;
+    var frameWidth, frameHeight;
+    if (parts) {
+      // Один шаг не пересчитывает размер по другой оси.
+      var unit = Math.min(width / 15, height / 9) * scale;
+      frameWidth = Math.min(width, parts.width * unit);
+      frameHeight = Math.min(height, parts.height * unit);
+    } else {
+      frameWidth = width * scale;
+      frameHeight = frameWidth / aspectRatio;
+      if (frameHeight > height * scale) {
+        frameHeight = height * scale;
+        frameWidth = frameHeight * aspectRatio;
+      }
     }
     frameWidth = Math.max(1, Math.floor(frameWidth));
     frameHeight = Math.max(1, Math.floor(frameHeight));
@@ -412,12 +420,32 @@
     return parked;
   }
 
-  scannerGlobal.appWebDocumentScanner = function (languageCode, compactUi, manualCapture, imageQuality, desktopFrame, frameAspectRatio, frameScale, keepMobileSession) {
+  scannerGlobal.appWebDocumentScanner = function (languageCode, compactUi, manualCapture, imageQuality, desktopFrame, frameAspectRatio, frameScale, keepMobileSession, useCameraFrame, frameWidthPart, frameHeightPart) {
     compactUi = compactUi === true;
     // Старый Dart-клиент может ещё передавать только первые четыре аргумента.
     desktopFrame = typeof desktopFrame === 'boolean' ? desktopFrame : isDesktopBrowser();
     keepMobileSession = keepMobileSession === true && !desktopFrame;
     if (desktopFrame) manualCapture = true;
+    var showCameraFrame = desktopFrame && useCameraFrame !== false;
+    var frameParts = {
+      width: Number.isInteger(frameWidthPart) ? frameWidthPart : 15,
+      height: Number.isInteger(frameHeightPart) ? frameHeightPart : 9
+    };
+    var hasFrameParts = Number.isInteger(frameWidthPart) && Number.isInteger(frameHeightPart);
+    var frameSizeChanged = false;
+    function currentFrameRect(width, height) {
+      return cameraFrameRect(
+        width, height, frameAspectRatio, frameScale,
+        hasFrameParts || frameSizeChanged ? frameParts : null
+      );
+    }
+    function rememberFrame(payload) {
+      if (frameSizeChanged) {
+        payload.frame_width = frameParts.width;
+        payload.frame_height = frameParts.height;
+      }
+      return payload;
+    }
     manualCapture = manualCapture === true;
     imageQuality = typeof imageQuality === 'number' ? Math.max(1, Math.min(100, imageQuality)) / 100 : 0.96;
     var labels = languageCode === 'ky' ? {
@@ -544,7 +572,7 @@
       stage.append(video, overlay);
       if (reusedMobileCamera) reusedMobileCamera.host.remove();
       var frameGuide = null;
-      if (desktopFrame) {
+      if (showCameraFrame) {
         frameGuide = document.createElement('div');
         frameGuide.id = 'app-web-camera-frame';
         frameGuide.setAttribute('role', 'img');
@@ -581,6 +609,52 @@
       shutter.textContent = labels.shutter;
       shutter.style.cssText = buttonStyle('white-space:nowrap');
       footer.append(messageWrap, shutter);
+      if (showCameraFrame) {
+        footer.style.cssText += ';flex-wrap:wrap';
+        var frameControls = document.createElement('div');
+        frameControls.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px';
+        [
+          {axis:'width', short:'W', label:languageCode === 'ky' ? 'Туурасы' : 'Ширина'},
+          {axis:'height', short:'H', label:languageCode === 'ky' ? 'Бийиктиги' : 'Высота'}
+        ].forEach(function (dimension) {
+          var group = document.createElement('div');
+          group.style.cssText = 'display:flex;align-items:center;gap:4px;color:white';
+          var value = document.createElement('span');
+          value.style.cssText = 'min-width:4ch;text-align:center;font-variant-numeric:tabular-nums';
+          var decrease = stepButton(-1);
+          var increase = stepButton(1);
+          function renderSize() {
+            value.textContent = dimension.short + ' ' + frameParts[dimension.axis];
+            decrease.disabled = frameParts[dimension.axis] <= 5;
+            increase.disabled = frameParts[dimension.axis] >= 20;
+          }
+          function stepButton(step) {
+            var button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = step < 0 ? '←' : '→';
+            button.setAttribute('aria-label', dimension.label + (step < 0 ? ' −' : ' +'));
+            button.style.cssText = [
+              'width:36px;height:36px;border:1px solid #abadad;border-radius:8px',
+              'background:#141919;color:white;font:inherit;cursor:pointer'
+            ].join(';');
+            button.addEventListener('click', function () {
+              if (settled) return;
+              var current = frameParts[dimension.axis];
+              var next = Math.max(5, Math.min(20, current + step));
+              if (next === current) return;
+              frameParts[dimension.axis] = next;
+              frameSizeChanged = true;
+              renderSize();
+              updateFrameGuide();
+            });
+            return button;
+          }
+          renderSize();
+          group.append(decrease, value, increase);
+          frameControls.append(group);
+        });
+        footer.append(frameControls);
+      }
       if (compactUi) {
         cancel.textContent = '×';
         cancel.style.cssText = buttonStyle([
@@ -688,7 +762,8 @@
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(value);
+        resolve(value === null && frameSizeChanged
+          ? JSON.stringify(rememberFrame({ cancelled: true })) : value);
       }
 
       function finishError(code, text) {
@@ -768,13 +843,26 @@
         overlayContext.restore();
       }
 
+      function updateFrameGuide() {
+        if (!frameGuide || !video.videoWidth || !video.videoHeight) return;
+        var sourceWidth = video.videoWidth;
+        var sourceHeight = video.videoHeight;
+        var frame = currentFrameRect(sourceWidth, sourceHeight);
+        // Рамка — отдельный слой DOM над видео, а не рисунок в canvas.
+        frameGuide.style.left = frame.x / sourceWidth * 100 + '%';
+        frameGuide.style.top = frame.y / sourceHeight * 100 + '%';
+        frameGuide.style.width = frame.width / sourceWidth * 100 + '%';
+        frameGuide.style.height = frame.height / sourceHeight * 100 + '%';
+        frameGuide.style.display = 'block';
+      }
+
       function capture(points) {
         if (settled || !video.videoWidth || !video.videoHeight) return;
         settled = true;
         message.textContent = labels.ready;
         progress.style.width = '100%';
         var captureCanvas = document.createElement('canvas');
-        var frame = desktopFrame ? cameraFrameRect(video.videoWidth, video.videoHeight, frameAspectRatio, frameScale) : null;
+        var frame = showCameraFrame ? currentFrameRect(video.videoWidth, video.videoHeight) : null;
         captureCanvas.width = frame ? frame.width : video.videoWidth;
         captureCanvas.height = frame ? frame.height : video.videoHeight;
         var context = captureCanvas.getContext('2d');
@@ -790,14 +878,14 @@
           context.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
         }
         var dataUrl = captureCanvas.toDataURL('image/jpeg', imageQuality);
-        var payload = JSON.stringify({
+        var payload = JSON.stringify(rememberFrame({
           image_base64: dataUrl.substring(dataUrl.indexOf(',') + 1),
           quad: manualCapture ? null : normalizedQuad(
             points || defaultQuad(analysisWidth, analysisHeight),
             analysisWidth,
             analysisHeight
           ),
-        });
+        }));
         // Let the green frame remain visible for one brief confirmation frame.
         scannerGlobal.setTimeout(function () {
           cleanup(true);
@@ -876,7 +964,7 @@
         message.textContent = languageCode === 'ky' ? 'Карточканы кадрга жайгаштырып, тартыңыз' : 'Поместите карточку в кадр и нажмите «Снять»';
         progressTrack.style.display = 'none';
       }
-      if (desktopFrame) {
+      if (showCameraFrame) {
         message.textContent = languageCode === 'ky' ? 'Карточканы алкакка жайгаштырып, тартыңыз' : 'Поместите карточку внутрь рамки и нажмите «Снять»';
       }
 
@@ -997,19 +1085,13 @@
           stageResizeObserver.observe(viewport);
         }
         shutter.disabled = false;
-        if (desktopFrame) {
-          var frame = cameraFrameRect(sourceWidth, sourceHeight, frameAspectRatio, frameScale);
-          // Рамка — отдельный слой DOM над видео, а не рисунок в canvas.
-          frameGuide.style.left = frame.x / sourceWidth * 100 + '%';
-          frameGuide.style.top = frame.y / sourceHeight * 100 + '%';
-          frameGuide.style.width = frame.width / sourceWidth * 100 + '%';
-          frameGuide.style.height = frame.height / sourceHeight * 100 + '%';
-          frameGuide.style.display = 'block';
-        }
+        updateFrameGuide();
         if (!manualCapture) animationFrame = requestAnimationFrame(analyze);
 
           if (desktopFrame) {
-            message.textContent = languageCode === 'ky' ? 'Карточканы алкакка жайгаштырып, тартыңыз' : 'Поместите карточку внутрь рамки и нажмите «Снять»';
+            message.textContent = showCameraFrame
+              ? (languageCode === 'ky' ? 'Карточканы алкакка жайгаштырып, тартыңыз' : 'Поместите карточку внутрь рамки и нажмите «Снять»')
+              : (languageCode === 'ky' ? 'Карточканы кадрга жайгаштырып, тартыңыз' : 'Поместите карточку в кадр и нажмите «Снять»');
             if (compactUi) message.style.display = 'none';
             if (!initial) {
               rememberedDeviceId = deviceId;
@@ -1114,7 +1196,7 @@
   // Kept public for deterministic browser tests with synthetic frames.
   scannerGlobal.appWebDocumentScanner.detectDocumentQuad = detectDocumentQuad;
   scannerGlobal.appWebDocumentScanner.revision = 'desktop-frame-4';
-  scannerGlobal.appWebDocumentScanner.assetRevision = 'mobile-session-10';
+  scannerGlobal.appWebDocumentScanner.assetRevision = 'mobile-session-10-frame-axes';
   scannerGlobal.appWebDocumentScanner.releaseCamera = function () {
     if (closeActiveScanner) closeActiveScanner();
     releaseParkedMobileCamera();
