@@ -297,15 +297,32 @@
         const sparse = await worker.recognize(canvas);
         await worker.setParameters({ tessedit_pageseg_mode: '6' });
         const block = await worker.recognize(canvas);
-        const texts = [
-          ((sparse.data || {}).text || '').trim(),
-          ((block.data || {}).text || '').trim(),
-        ].filter(function (value, index, values) {
-          return value.length > 0 && values.indexOf(value) === index;
-        });
+        // Обе попытки читают один снимок. Передаём геометрию в координатах исходного оборота.
+        function inventoryLines(data, pass) {
+          function bounds(box) {
+            if (!box) return null;
+            return {
+              left: box.x0 / canvas.width, top: box.y0 / canvas.height,
+              width: (box.x1 - box.x0) / canvas.width,
+              height: (box.y1 - box.y0) / canvas.height,
+            };
+          }
+          const rows = data.lines?.length ? data.lines : (data.text || '').split('\n').map(text => ({ text }));
+          return rows.map((line, index) => ({
+            id: 'inventory_' + pass + '_' + index,
+            text: (line.text || '').trim(),
+            confidence: (line.confidence || 0) / 100,
+            bounds: bounds(line.bbox),
+            elements: (line.words || []).map(word => ({
+              text: word.text, bounds: bounds(word.bbox), confidence: (word.confidence || 0) / 100,
+            })),
+          })).filter(line => line.text);
+        }
+        const lines = inventoryLines(sparse.data || {}, 'sparse')
+          .concat(inventoryLines(block.data || {}, 'block'));
         return JSON.stringify({
-          text: texts.join('\n'),
-          lines: [],
+          text: lines.map(line => line.text).join('\n'),
+          lines,
           imageWidth: imageWidth,
           imageHeight: imageHeight,
         });
